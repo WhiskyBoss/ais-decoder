@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AIS 船舶訊息解碼 AIS Decoder</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#071522;color:#e8f2f8}
+header{padding:22px 16px 8px;max-width:1080px;margin:auto}h1{margin:0;font-size:clamp(24px,5vw,40px)}h1 span{color:#38bdf8}
+.sub{color:#9fc3d8;line-height:1.6}main{max-width:1080px;margin:auto;padding:12px 16px 30px;display:grid;gap:14px}
+.card{background:#0d2236;border:1px solid #1d415e;border-radius:16px;padding:16px;box-shadow:0 8px 30px #0006}
+textarea{width:100%;min-height:130px;background:#06111d;color:#b7f0c9;border:1px solid #2a5a7d;border-radius:10px;padding:12px;font:13px/1.55 ui-monospace,monospace;word-break:break-all}
+button{background:#0284c7;color:#fff;border:0;border-radius:999px;padding:9px 15px;font-weight:700;cursor:pointer;margin:4px 4px 4px 0}
+button.alt{background:#164e63}button:active{transform:scale(.98)}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}.badge{padding:2px 9px;border-radius:999px;font-size:12px;font-weight:700}
+.ok{background:#14532d;color:#bbf7d0}.bad{background:#7f1d1d;color:#fecaca}.warn{background:#713f12;color:#fde68a}.info{background:#164e63;color:#a5f3fc}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:7px 8px;border-bottom:1px solid #1d415e;text-align:left;vertical-align:top}
+th{color:#7dd3fc;width:38%}code{color:#fde68a;word-break:break-all}.muted{color:#9fc3d8;font-size:13px;line-height:1.6}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:14px}canvas{width:100%;height:260px;background:#06111d;border-radius:12px;border:1px solid #1d415e}
+.big{font-size:22px;font-weight:800;color:#7dd3fc}footer{max-width:1080px;margin:auto;padding:0 16px 34px;color:#8fb2c7;font-size:13px;line-height:1.7}
+details{margin-top:8px}summary{cursor:pointer;color:#7dd3fc}
+</style></head><body>
+<header><h1>📡 AIS 船舶訊息解碼 <span>AIS Decoder</span></h1>
+<p class="sub">貼上真實 NMEA <code>!AIVDM</code> / <code>!AIVDO</code> 句子，依 ITU-R M.1371 規格驗證 XOR 校驗和、還原 6-bit ASCII payload 位元流，並解碼訊息類型 1／2／3（Class A 位置）、5（靜態與航程）、18（Class B 位置）、24（Class B 靜態 A／B 部）。多段訊息（Type 5）會自動依序號與頻道組裝。</p></header>
+<main>
+<section class="card"><h2>輸入句子</h2>
+<textarea id="input" aria-label="AIVDM 句子"></textarea>
+<div class="row" id="samples"></div>
+<div class="row"><button id="decode">解碼 Decode</button><button class="alt" id="clear">清除</button>
+<span class="muted">每行一句；可一次貼多艘船。校驗和錯誤的句子會被標記且不解碼。</span></div>
+<p class="muted" id="summary"></p></section>
+<section class="card"><h2>位置散佈圖（經緯度）</h2><canvas id="map" width="900" height="360"></canvas>
+<p class="muted">僅繪製含有效經緯度的訊息；座標軸自動縮放（等距投影示意，非航海圖）。</p></section>
+<section><div class="grid" id="results"></div></section>
+<section class="card"><h2>6-bit ASCII 如何還原？</h2>
+<p class="muted">每個 payload 字元 <code>c</code> 轉為 6 位元值：<code>v = ord(c) − 48；若 v &gt; 40 則 v −= 8</code>。串接所有位元後，扣掉句子宣告的 fill bits，再依訊息類型逐欄位切分：前 6 bits 為類型、接著 2 bits repeat、30 bits MMSI。經緯度以 1/10000 分（即除以 600000）為單位，負值表西經／南緯，採二補數。文字欄位用 6-bit ASCII 表（<code>@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_ !\"#$%&amp;'()*+,-./0123456789:;&lt;=&gt;?</code>），以 <code>@</code> 填補。校驗和為 <code>!</code> 與 <code>*</code> 之間所有字元的 XOR，以兩位十六進位表示。</p></section>
+</main>
+<footer><p><strong>免責聲明 Disclaimer：</strong>本網站為非營利教育用途，僅供教學與研究示意；解碼結果可能因句子損壞、規格版本差異而有誤，不得用於航行、避碰或任何安全關鍵用途。範例中 Type 1 與 Type 5 為公開文件記載之真實句子；Type 18／24 範例為依規格組裝的教學句子（示意）。approximations / 示意 / 教學模型。</p></footer>
+<script>
+"use strict";
+var TEXT_TABLE="@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !\"#$%&'()*+,-./0123456789:;<=>?";
+var NAV_STATUS=["動力航行中","錨泊","未受控制","操縱受限","受吃水限制","繫泊","擱淺","從事漁撈","帆船航行中","保留(HSC)","保留(WIG)","保留","保留","保留","AIS-SART","未定義"];
+var SHIP_TYPES={30:"漁船",31:"拖船",32:"拖船(大型)",33:"挖泥船",34:"潛水作業",35:"軍艦",36:"帆船",37:"遊艇",40:"高速船",50:"引水船",51:"搜救船",52:"拖船",53:"港務船",54:"防污船",55:"執法船",58:"醫療船",60:"客船",70:"貨船",71:"貨船(危險品A)",72:"貨船(危險品B)",73:"貨船(危險品C)",74:"貨船(危險品D)",80:"油輪",81:"油輪(危險品A)",82:"油輪(危險品B)",83:"油輪(危險品C)",84:"油輪(危險品D)",90:"其他"};
+function shipTypeName(c){if(c===0)return"未指定";if(SHIP_TYPES[c])return SHIP_TYPES[c];var g=Math.floor(c/10)*10;return (SHIP_TYPES[g]?SHIP_TYPES[g]+"類":"其他")+" ("+c+")";}
+function checksum(body){var x=0;for(var i=0;i<body.length;i++)x^=body.charCodeAt(i);return ("0"+x.toString(16).toUpperCase()).slice(-2);}
+function payloadToBits(payload,fill){
+  var bits="";
+  for(var i=0;i<payload.length;i++){var v=payload.charCodeAt(i)-48;if(v>40)v-=8;
+    if(v<0||v>63)throw new Error("payload 含非法字元: "+payload[i]);
+    bits+=("00000"+v.toString(2)).slice(-6);}
+  if(fill>0)bits=bits.slice(0,bits.length-fill);
+  return bits;
+}
+function Reader(bits){this.bits=bits;this.pos=0;}
+Reader.prototype.u=function(n){var s=this.bits.substr(this.pos,n);this.pos+=n;
+  if(s.length<n)throw new Error("位元不足: 需要 "+n+" bits，僅剩 "+s.length);
+  return parseInt(s,2);};
+Reader.prototype.s=function(n){var v=this.u(n);if(v>=Math.pow(2,n-1))v-=Math.pow(2,n);return v;};
+Reader.prototype.text=function(n){var out="";for(var i=0;i<n/6;i++)out+=TEXT_TABLE[this.u(6)];return out.replace(/@+$/,"").trim();};
+function lonVal(raw){return raw===108600000?null:raw/600000;}
+function latVal(raw){return raw===54600000?null:raw/600000;}
+function sogVal(raw){if(raw===1023)return null;if(raw===1022)return 102.2;return raw/10;}
+function cogVal(raw){return raw===3600?null:raw/10;}
+function hdgVal(raw){return raw===511?null:raw;}
+function rotVal(raw){if(raw===-128)return null;if(raw===127)return 720;if(raw===-127)return -720;
+  var v=Math.pow(Math.abs(raw)/4.733,2);return raw<0?-v:v;}
+function decodeBits(bits){
+  var r=new Reader(bits),type=r.u(6),repeat=r.u(2),mmsi=r.u(30);
+  var m={type:type,repeat:repeat,mmsi:mmsi,bitLength:bits.length};
+  if(type===1||type===2||type===3){
+    m.navStatus=r.u(4);m.navStatusText=NAV_STATUS[m.navStatus];
+    m.rotRaw=r.s(8);m.rotDegPerMin=rotVal(m.rotRaw);
+    m.sogKn=sogVal(r.u(10));m.posAccuracy=r.u(1);
+    m.lon=lonVal(r.s(28));m.lat=latVal(r.s(27));
+    m.cogDeg=cogVal(r.u(12));m.headingDeg=hdgVal(r.u(9));m.timestampSec=r.u(6);
+    m.maneuver=r.u(2);r.u(3);m.raim=r.u(1);m.radioStatus=r.u(19);
+  }else if(type===5){
+    m.aisVersion=r.u(2);m.imo=r.u(30);m.callsign=r.text(42);m.shipName=r.text(120);
+    m.shipType=r.u(8);m.shipTypeText=shipTypeName(m.shipType);
+    m.dimBow=r.u(9);m.dimStern=r.u(9);m.dimPort=r.u(6);m.dimStarboard=r.u(6);
+    m.lengthM=m.dimBow+m.dimStern;m.beamM=m.dimPort+m.dimStarboard;
+    m.epfd=r.u(4);m.etaMonth=r.u(4);m.etaDay=r.u(5);m.etaHour=r.u(5);m.etaMinute=r.u(6);
+    m.draughtM=r.u(8)/10;m.destination=r.text(120);m.dte=r.u(1);
+  }else if(type===18){
+    r.u(8);m.sogKn=sogVal(r.u(10));m.posAccuracy=r.u(1);
+    m.lon=lonVal(r.s(28));m.lat=latVal(r.s(27));
+    m.cogDeg=cogVal(r.u(12));m.headingDeg=hdgVal(r.u(9));m.timestampSec=r.u(6);
+    r.u(2);m.csUnit=r.u(1);m.displayFlag=r.u(1);m.dscFlag=r.u(1);m.bandFlag=r.u(1);
+    m.msg22Flag=r.u(1);m.assigned=r.u(1);m.raim=r.u(1);m.radioStatus=r.u(20);
+  }else if(type===24){
+    m.part=r.u(2);
+    if(m.part===0){m.shipName=r.text(120);}
+    else if(m.part===1){m.shipType=r.u(8);m.shipTypeText=shipTypeName(m.shipType);
+      m.vendorId=r.text(42);m.callsign=r.text(42);
+      m.dimBow=r.u(9);m.dimStern=r.u(9);m.dimPort=r.u(6);m.dimStarboard=r.u(6);
+      m.lengthM=m.dimBow+m.dimStern;m.beamM=m.dimPort+m.dimStarboard;}
+  }else{m.note="此類型未實作欄位解碼，僅顯示類型與 MMSI";}
+  return m;
+}
+function decodePayload(payload,fill){return decodeBits(payloadToBits(payload,fill||0));}
+function parseSentence(line){
+  line=String(line).trim();
+  var out={raw:line,ok:false};
+  var m=line.match(/^([!$])(AIVD[MO]),(\d+),(\d+),([^,]*),([AB12]?),([^,]*),(\d)\*([0-9A-Fa-f]{2})$/);
+  if(!m){out.error="格式不符 NMEA AIVDM/AIVDO";return out;}
+  out.talker=m[2];out.total=+m[3];out.part=+m[4];out.seq=m[5];out.channel=m[6];
+  out.payload=m[7];out.fill=+m[8];out.checksumGiven=m[9].toUpperCase();
+  out.checksumCalc=checksum(line.slice(1,line.indexOf("*")));
+  out.checksumValid=out.checksumCalc===out.checksumGiven;
+  if(!out.checksumValid){out.error="校驗和錯誤：給定 "+out.checksumGiven+"，計算 "+out.checksumCalc;return out;}
+  out.ok=true;return out;
+}
+function decodeText(text){
+  var lines=String(text).split(/\r?\n/).map(function(s){return s.trim();}).filter(Boolean);
+  var parsed=lines.map(parseSentence),messages=[],groups={};
+  parsed.forEach(function(p){
+    if(!p.ok){messages.push({error:p.error,raw:p.raw,checksumValid:false});return;}
+    if(p.total===1){try{messages.push({sentence:p,message:decodePayload(p.payload,p.fill)});}
+      catch(e){messages.push({error:e.message,raw:p.raw});}}
+    else{var key=p.talker+"|"+p.seq+"|"+p.channel+"|"+p.total;
+      (groups[key]=groups[key]||[]).push(p);}
+  });
+  Object.keys(groups).forEach(function(key){
+    var parts=groups[key].slice().sort(function(a,b){return a.part-b.part;});
+    if(parts.length!==parts[0].total){
+      messages.push({error:"多段訊息不完整：收到 "+parts.length+"/"+parts[0].total+" 段",raw:parts.map(function(p){return p.raw;}).join("\n")});return;}
+    var payload=parts.map(function(p){return p.payload;}).join("");
+    var fill=parts[parts.length-1].fill;
+    try{messages.push({sentences:parts,message:decodePayload(payload,fill)});}
+    catch(e){messages.push({error:e.message,raw:payload});}
+  });
+  return{parsed:parsed,messages:messages};
+}
+var SAMPLES=[
+ {label:"Type 1 真實範例",text:"!AIVDM,1,1,,B,177KQJ5000G?tO`K>RA1wUbN0TKH,0*5C"},
+ {label:"Type 5 真實範例（EVER DIADEM）",text:"!AIVDM,2,1,3,B,55?MbV02;H;s<HtKR20EHE:0@T4@Dn2222222216L961O5Gf0NSQEp6ClRp8,0*1D\n!AIVDM,2,2,3,B,88888888880,2*24"},
+ {label:"Type 18 教學範例（高雄外海）",text:"!AIVDM,1,1,,A,B6<f`Nh0E:9aTP3?031=8v?40000,0*1B"},
+ {label:"Type 24 A+B 教學範例",text:"!AIVDM,1,1,,A,H6<faj0d5H4h4r1=@5800000000,2*79\n!AIVDM,1,1,,A,H6<faj4U;1Fijkl2Fijkl01P3440,0*02"},
+ {label:"全部一起",text:"!AIVDM,1,1,,B,177KQJ5000G?tO`K>RA1wUbN0TKH,0*5C\n!AIVDM,2,1,3,B,55?MbV02;H;s<HtKR20EHE:0@T4@Dn2222222216L961O5Gf0NSQEp6ClRp8,0*1D\n!AIVDM,2,2,3,B,88888888880,2*24\n!AIVDM,1,1,,A,B6<f`Nh0E:9aTP3?031=8v?40000,0*1B\n!AIVDM,1,1,,A,H6<faj0d5H4h4r1=@5800000000,2*79\n!AIVDM,1,1,,A,H6<faj4U;1Fijkl2Fijkl01P3440,0*02"}
+];
+var state={result:null};
+function fmt(v,d){return v===null||v===undefined?"—（未提供）":(typeof v==="number"?v.toFixed(d===undefined?2:d):v);}
+function rowsFor(m){
+  var rows=[["訊息類型 Type",m.type],["MMSI",m.mmsi],["位元長度",m.bitLength+" bits"]];
+  if(m.shipName)rows.push(["船名 Ship name",m.shipName]);
+  if(m.callsign)rows.push(["呼號 Callsign",m.callsign]);
+  if(m.imo!==undefined)rows.push(["IMO 編號",m.imo||"—"]);
+  if(m.shipTypeText)rows.push(["船舶類型",m.shipTypeText]);
+  if(m.navStatusText)rows.push(["航行狀態",m.navStatus+" · "+m.navStatusText]);
+  if(m.lat!==undefined)rows.push(["緯度 Latitude",fmt(m.lat,6)+"°"],["經度 Longitude",fmt(m.lon,6)+"°"]);
+  if(m.sogKn!==undefined)rows.push(["對地航速 SOG",fmt(m.sogKn,1)+" kn"]);
+  if(m.cogDeg!==undefined)rows.push(["對地航向 COG",fmt(m.cogDeg,1)+"°"]);
+  if(m.headingDeg!==undefined)rows.push(["船艏向 Heading",fmt(m.headingDeg,0)+"°"]);
+  if(m.rotDegPerMin!==undefined)rows.push(["轉向率 ROT",fmt(m.rotDegPerMin,2)+" °/min"]);
+  if(m.timestampSec!==undefined)rows.push(["UTC 秒 Timestamp",m.timestampSec]);
+  if(m.lengthM!==undefined)rows.push(["船長 × 船寬",m.lengthM+" m × "+m.beamM+" m（艏 "+m.dimBow+"／艉 "+m.dimStern+"／左 "+m.dimPort+"／右 "+m.dimStarboard+"）"]);
+  if(m.draughtM!==undefined)rows.push(["吃水 Draught",fmt(m.draughtM,1)+" m"]);
+  if(m.destination)rows.push(["目的地 Destination",m.destination]);
+  if(m.etaMonth!==undefined)rows.push(["ETA (UTC)",m.etaMonth+"/"+m.etaDay+" "+m.etaHour+":"+("0"+m.etaMinute).slice(-2)]);
+  if(m.part!==undefined)rows.push(["Part",m.part===0?"A（船名）":"B（類型／尺寸）"]);
+  if(m.note)rows.push(["備註",m.note]);
+  return rows;
+}
+function drawMap(msgs){
+  var cv=document.getElementById("map");if(!cv||!cv.getContext)return;
+  var ctx=cv.getContext("2d");if(!ctx)return;
+  var pts=msgs.filter(function(x){return x.message&&x.message.lat!=null&&x.message.lon!=null;})
+              .map(function(x){return x.message;});
+  ctx.clearRect(0,0,cv.width,cv.height);ctx.strokeStyle="#1d415e";ctx.fillStyle="#9fc3d8";ctx.font="13px sans-serif";
+  for(var i=1;i<6;i++){ctx.beginPath();ctx.moveTo(cv.width*i/6,0);ctx.lineTo(cv.width*i/6,cv.height);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(0,cv.height*i/6);ctx.lineTo(cv.width,cv.height*i/6);ctx.stroke();}
+  if(!pts.length){ctx.fillText("尚無位置資料",20,30);return;}
+  var lons=pts.map(function(p){return p.lon;}),lats=pts.map(function(p){return p.lat;});
+  var minLon=Math.min.apply(null,lons),maxLon=Math.max.apply(null,lons),
+      minLat=Math.min.apply(null,lats),maxLat=Math.max.apply(null,lats);
+  var padLon=Math.max(0.05,(maxLon-minLon)*0.2),padLat=Math.max(0.05,(maxLat-minLat)*0.2);
+  minLon-=padLon;maxLon+=padLon;minLat-=padLat;maxLat+=padLat;
+  pts.forEach(function(p){
+    var x=(p.lon-minLon)/(maxLon-minLon)*cv.width,y=cv.height-(p.lat-minLat)/(maxLat-minLat)*cv.height;
+    ctx.fillStyle="#f59e0b";ctx.beginPath();ctx.arc(x,y,7,0,7);ctx.fill();
+    ctx.fillStyle="#e8f2f8";ctx.fillText(String(p.mmsi),x+10,y+4);
+    if(p.cogDeg!=null){var a=(p.cogDeg-90)*Math.PI/180;ctx.strokeStyle="#38bdf8";ctx.beginPath();
+      ctx.moveTo(x,y);ctx.lineTo(x+Math.cos(a)*34,y+Math.sin(a)*34);ctx.stroke();}
+  });
+  ctx.fillStyle="#9fc3d8";
+  ctx.fillText("lon "+minLon.toFixed(3)+" … "+maxLon.toFixed(3)+"   lat "+minLat.toFixed(3)+" … "+maxLat.toFixed(3),12,cv.height-10);
+}
+function render(){
+  var text=document.getElementById("input").value;
+  var res=decodeText(text);state.result=res;
+  var good=res.messages.filter(function(m){return m.message;}).length;
+  document.getElementById("summary").textContent="共 "+res.parsed.length+" 句，成功解碼 "+good+" 則訊息，"+
+    res.messages.filter(function(m){return m.error;}).length+" 則錯誤。";
+  var html="";
+  res.messages.forEach(function(item){
+    if(item.error){html+='<article class="card"><span class="badge bad">錯誤</span><p>'+item.error+
+      '</p><code>'+String(item.raw).replace(/</g,"&lt;")+"</code></article>";return;}
+    var m=item.message;
+    html+='<article class="card"><div class="row"><span class="badge ok">校驗和 ✓</span>'+
+      '<span class="badge info">Type '+m.type+'</span>'+(m.shipName?'<span class="big">'+m.shipName+"</span>":"")+"</div><table>";
+    rowsFor(m).forEach(function(r){html+="<tr><th>"+r[0]+"</th><td>"+r[1]+"</td></tr>";});
+    html+="</table></article>";
+  });
+  document.getElementById("results").innerHTML=html||'<p class="muted">尚無結果</p>';
+  drawMap(res.messages);
+}
+function init(){
+  var box=document.getElementById("samples");
+  SAMPLES.forEach(function(s,i){var b=document.createElement("button");b.className="alt";b.textContent=s.label;
+    b.onclick=function(){document.getElementById("input").value=s.text;render();};box.appendChild(b);});
+  document.getElementById("decode").onclick=render;
+  document.getElementById("clear").onclick=function(){document.getElementById("input").value="";render();};
+  document.getElementById("input").value=SAMPLES[4].text;render();
+}
+window.__app={checksum:checksum,payloadToBits:payloadToBits,decodeBits:decodeBits,decodePayload:decodePayload,
+  parseSentence:parseSentence,decodeText:decodeText,shipTypeName:shipTypeName,rotVal:rotVal,SAMPLES:SAMPLES,state:state};
+init();
+</script></body></html>
